@@ -29,7 +29,7 @@ public enum DialogHostOpenDialogCommandDataContextSource
 }
 
 [TemplatePart(Name = PopupPartName, Type = typeof(Popup))]
-[TemplatePart(Name = PopupPartName, Type = typeof(ContentControl))]
+[TemplatePart(Name = PopupContentPartName, Type = typeof(ContentControl))]
 [TemplatePart(Name = ContentCoverGridName, Type = typeof(Grid))]
 [TemplateVisualState(GroupName = "PopupStates", Name = OpenStateName)]
 [TemplateVisualState(GroupName = "PopupStates", Name = ClosedStateName)]

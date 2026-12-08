@@ -14,8 +14,10 @@ public class SnackbarMessageQueue : ISnackbarMessageQueue, IDisposable
     private readonly ManualResetEvent _disposedEvent = new(false);
     private readonly ManualResetEvent _pausedEvent = new(false);
     private readonly SemaphoreSlim _showMessageSemaphore = new(1, 1);
+    private readonly object _lifetimeLock = new();
     private int _pauseCounter;
-    private bool _isDisposed;
+    private volatile bool _isDisposed;
+    private Task? _durationTask;
 
     public IReadOnlyList<SnackbarMessageQueueItem> QueuedMessages
     {
@@ -139,15 +141,22 @@ public class SnackbarMessageQueue : ISnackbarMessageQueue, IDisposable
 
     internal Action Pause()
     {
-        if (_isDisposed) return () => { };
+        lock (_lifetimeLock)
+        {
+            if (_isDisposed) return () => { };
 
-        if (Interlocked.Increment(ref _pauseCounter) == 1)
-            _pausedEvent.Set();
+            if (Interlocked.Increment(ref _pauseCounter) == 1)
+                _pausedEvent.Set();
+        }
 
         return () =>
         {
-            if (Interlocked.Decrement(ref _pauseCounter) == 0)
-                _pausedEvent.Reset();
+            lock (_lifetimeLock)
+            {
+                if (_isDisposed) return;
+                if (Interlocked.Decrement(ref _pauseCounter) == 0)
+                    _pausedEvent.Reset();
+            }
         };
     }
 
@@ -250,35 +259,49 @@ public class SnackbarMessageQueue : ISnackbarMessageQueue, IDisposable
         }
     }
 
-    private void StartDuration(TimeSpan minimumDuration, EventWaitHandle durationPassedWaitHandle)
+    internal Task StartDuration(TimeSpan minimumDuration, EventWaitHandle durationPassedWaitHandle)
     {
         if (durationPassedWaitHandle is null) throw new ArgumentNullException(nameof(durationPassedWaitHandle));
 
-        var completionTime = DateTime.Now.Add(minimumDuration);
-
-        //this keeps the event waiting simpler, rather that actually watching play -> pause -> play -> pause etc
-        var granularity = TimeSpan.FromMilliseconds(200);
-
-        Task.Run(() =>
+        lock (_lifetimeLock)
         {
-            while (true)
+            if (_isDisposed)
             {
-                if (DateTime.Now >= completionTime) // time is over
-                {
-                    durationPassedWaitHandle.Set();
-                    break;
-                }
-
-                if (_disposedEvent.WaitOne(granularity)) // queue is disposed
-                    break;
-
-                if (durationPassedWaitHandle.WaitOne(TimeSpan.Zero)) // manual exit (like message action click)
-                    break;
-
-                if (_pausedEvent.WaitOne(TimeSpan.Zero)) // on pause completion time is extended
-                    completionTime = completionTime.Add(granularity);
+                durationPassedWaitHandle.Set();
+                return Task.CompletedTask;
             }
-        });
+
+            var completionTime = DateTime.Now.Add(minimumDuration);
+
+            //this keeps the event waiting simpler, rather that actually watching play -> pause -> play -> pause etc
+            var granularity = TimeSpan.FromMilliseconds(200);
+
+            _durationTask = Task.Run(() =>
+            {
+                while (true)
+                {
+                    if (DateTime.Now >= completionTime) // time is over
+                    {
+                        durationPassedWaitHandle.Set();
+                        break;
+                    }
+
+                    if (_disposedEvent.WaitOne(granularity)) // queue is disposed
+                    {
+                        durationPassedWaitHandle.Set();
+                        break;
+                    }
+
+                    if (durationPassedWaitHandle.WaitOne(TimeSpan.Zero)) // manual exit (like message action click)
+                        break;
+
+                    if (_pausedEvent.WaitOne(TimeSpan.Zero)) // on pause completion time is extended
+                        completionTime = completionTime.Add(granularity);
+                }
+            });
+
+            return _durationTask;
+        }
     }
 
     private async Task ShowNextAsync()
@@ -304,6 +327,8 @@ public class SnackbarMessageQueue : ISnackbarMessageQueue, IDisposable
             LinkedListNode<SnackbarMessageQueueItem>? messageNode;
             lock (_snackbarMessagesLock)
             {
+                if (_isDisposed)
+                    return;
                 messageNode = _snackbarMessages.First;
                 if (messageNode is null)
                     return;
@@ -342,7 +367,7 @@ public class SnackbarMessageQueue : ISnackbarMessageQueue, IDisposable
         var mouseNotOverManagedWaitHandle = tuple.Item2;
 
         var durationPassedWaitHandle = new ManualResetEvent(false);
-        StartDuration(messageQueueItem.Duration.Add(snackbar.ActivateStoryboardDuration), durationPassedWaitHandle);
+        _ = StartDuration(messageQueueItem.Duration.Add(snackbar.ActivateStoryboardDuration), durationPassedWaitHandle);
 
         //wait until time span completed (including pauses and mouse overs), or the action is clicked
         await WaitForCompletionAsync(mouseNotOverManagedWaitHandle, durationPassedWaitHandle, actionClickWaitHandle);
@@ -431,8 +456,25 @@ public class SnackbarMessageQueue : ISnackbarMessageQueue, IDisposable
 
     public void Dispose()
     {
-        _isDisposed = true;
-        _disposedEvent.Set();
+        Task? durationTask;
+        lock (_lifetimeLock)
+        {
+            if (_isDisposed)
+                return;
+
+            _isDisposed = true;
+            _disposedEvent.Set();
+            durationTask = _durationTask;
+        }
+
+        lock (_snackbarMessagesLock)
+        {
+            _snackbarMessages.Clear();
+            _closeSnackbarEvent?.Set();
+        }
+
+        durationTask?.GetAwaiter().GetResult();
+
         _disposedEvent.Dispose();
         _pausedEvent.Dispose();
     }

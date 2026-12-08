@@ -1,4 +1,5 @@
 ﻿using System.ComponentModel;
+using System.Threading;
 using System.Windows.Threading;
 using Xunit;
 
@@ -80,6 +81,31 @@ public sealed class SnackbarMessageQueueTests : IDisposable
         Assert.Equal("Content", messages[0].Content);
         Assert.Equal("Action Content", messages[0].ActionContent);
         Assert.True(messages[0].IsPromoted);
+    }
+
+    [Fact]
+    public async Task Dispose_ReleasesDurationWorkerAndIsIdempotent()
+    {
+        using var durationPassed = new ManualResetEvent(false);
+        Task durationTask = _snackbarMessageQueue.StartDuration(TimeSpan.FromHours(1), durationPassed);
+
+        _snackbarMessageQueue.Dispose();
+
+        await durationTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(durationPassed.WaitOne(TimeSpan.Zero));
+        _snackbarMessageQueue.Dispose();
+    }
+
+    [Fact]
+    public void StartDuration_AfterDispose_CompletesImmediately()
+    {
+        _snackbarMessageQueue.Dispose();
+        using var durationPassed = new ManualResetEvent(false);
+
+        Task durationTask = _snackbarMessageQueue.StartDuration(TimeSpan.FromHours(1), durationPassed);
+
+        Assert.True(durationTask.IsCompleted);
+        Assert.True(durationPassed.WaitOne(TimeSpan.Zero));
     }
 
     private void Dispose(bool disposing)

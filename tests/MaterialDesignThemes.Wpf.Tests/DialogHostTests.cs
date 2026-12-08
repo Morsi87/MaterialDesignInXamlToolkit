@@ -22,6 +22,16 @@ public class DialogHostTests : IDisposable
     }
 
     [StaFact]
+    public void TemplateParts_DeclarePopupContentPartName()
+    {
+        var templateParts = typeof(DialogHost).GetCustomAttributes(typeof(TemplatePartAttribute), true)
+            .Cast<TemplatePartAttribute>();
+
+        Assert.Contains(templateParts, part =>
+            part.Name == DialogHost.PopupContentPartName && part.Type == typeof(ContentControl));
+    }
+
+    [StaFact]
     public void CanOpenAndCloseDialogWithIsOpen()
     {
         _dialogHost.IsOpen = true;
